@@ -1698,10 +1698,10 @@ static void pressure_config(void)
     for (i = 0; i < 4; i++) v[i] = (e[12 + i] >= 1 && e[12 + i] <= 12) ? e[12 + i] : 1;
 
     screen("Pressure analog defaults");
-    printf("  These four are analog pressure channels, not buttons.\n");
-    printf("  USB HID carries only 8 analog axes and the two sticks use 4,\n");
-    printf("  so these 4 pressure channels are what a normal HID driver sees.\n");
-    printf("  The API still reads all 12 at once (Live pressure).\n\n");
+    printf("  These four are the free analogs you can assign to.\n");
+    printf("  USB HID carries only 8 analog axes and the two PSX sticks use 4,\n");
+    printf("  so these 4 pressure channels are free to program.\n");
+    printf("  The API can use all 12 at once (see Live pressure).\n\n");
     for (i = 0; i < 4; i++) {
         int j;
         printf("  analog %d is now %-12s   pick 1-12 or Enter to keep\n", i + 1,
