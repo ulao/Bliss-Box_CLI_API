@@ -12,7 +12,7 @@
     - stick range (N64 / GameCube / Wii / Atari 5200 / custom)
     - button mapping (presets, per button editing, apply or save)
     - native "talk to controller" transfers
-    - PSX pressure (live bars + pressure defaults)
+    - PSX pressure (live bars + which 4 analogs go over HID)
     - EEPROM dump / decode
     - Dreamcast VMU LCD image (view, save BMP, upload)
     - player ID
@@ -1697,11 +1697,14 @@ static void pressure_config(void)
     }
     for (i = 0; i < 4; i++) v[i] = (e[12 + i] >= 1 && e[12 + i] <= 12) ? e[12 + i] : 1;
 
-    screen("PSX pressure defaults");
-    printf("  These four buttons report pressure on a Dual Shock 2.\n\n");
+    screen("Pressure analog defaults");
+    printf("  These four are analog pressure channels, not buttons.\n");
+    printf("  USB HID carries only 8 analog axes and the two sticks use 4,\n");
+    printf("  so these 4 pressure channels are what a normal HID driver sees.\n");
+    printf("  The API still reads all 12 at once (Live pressure).\n\n");
     for (i = 0; i < 4; i++) {
         int j;
-        printf("  button %d is now %-12s   pick 1-12 or Enter to keep\n", i + 1,
+        printf("  analog %d is now %-12s   pick 1-12 or Enter to keep\n", i + 1,
                pressure_name(v[i] - 1));
         printf("    ");
         for (j = 0; j < 6; j++) printf("%2d %-12s", j + 1, pressure_name(j));
@@ -1721,7 +1724,7 @@ static void pressure_config(void)
     bb_sleep(50);
     bb_cmd(0x01, 0xff, 0x01, 0, 0);
     col(C_OK);
-    printf("\n  Pressure defaults written.\n");
+    printf("\n  Pressure analog defaults written.\n");
     col(C_DEF);
     pause_any();
 }
@@ -1731,9 +1734,9 @@ static void menu_pressure(void)
     for (;;) {
         char key[8];
         screen("Pressure");
-        printf("  Live levels and the four pressure buttons used by PS2 pads.\n\n");
-        item("1", "Live pressure", "Dual Shock 2");
-        item("2", "Pressure button defaults", "which buttons report pressure");
+        printf("  Live levels, and which pressure analogs go over HID.\n\n");
+        item("1", "Live pressure", "all 12 analogs, through the API");
+        item("2", "Pressure analog defaults", "which 4 of the 12 go over HID");
         item("B", "Back", "");
         if (!ask("\n  choice: ", key, sizeof(key))) return;
         if (key[0] == '1') pressure_live();
@@ -2667,7 +2670,7 @@ static void main_menu(void)
         item("5", "Stick range", "N64 / GC / Wii / Atari");
         item("6", "Button mapping", "");
         item("7", "Talk to controller", "native commands");
-        item("8", "Pressure", "live PSX pressure + defaults");
+        item("8", "Pressure", "live bars, HID analog selection");
         item("9", "EEPROM", "dump and decode");
         item("10", "VMU LCD", "Dreamcast screen image");
         item("11", "Player ID", "");

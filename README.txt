@@ -25,7 +25,7 @@ Menus
   5   Stick range           default / N64 / GameCube / Atari 5200 / Wii / custom
   6   Button mapping        presets, per button edit, apply or save
   7   Talk to controller    native transfer, shows the reply
-  8   Pressure              live PSX pressure bars, PS2 pressure defaults
+  8   Pressure              live bars (all 12 analogs), HID analog defaults
   9   EEPROM                hex dump, decoded fields, save to .bin
  10   VMU LCD               read, ASCII preview, save BMP, upload bmp/lcd/vms
  11   Player ID             change the adapter player number
@@ -55,6 +55,10 @@ Notes
   writes a 48x32 BMP you can open in an image viewer.
 - Pressure bars need a Dual Shock 2 (or another pad that reports
   pressure).  Other pads show the info fields only.
+- A Dual Shock 2 has 12 pressure analogs, but USB HID has room for only
+  8 axes and the two sticks already use 4.  The analog defaults choose
+  which 4 pressure channels normal HID sees; the API still reads all 12
+  in the live view.
 
 Firmware support
 ----------------
