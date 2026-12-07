@@ -1251,6 +1251,29 @@ static void menu_modes(void)
 /* rumble                                                             */
 /* ------------------------------------------------------------------ */
 
+static void rumble_send(int motor, int strength, int length)
+{
+    unsigned char lo = (unsigned char)(length & 0xff);
+    unsigned char hi = (unsigned char)((length >> 8) & 0xff);
+
+    if (motor == 3) {
+        bb_cmd(0x04, 0x02, (unsigned char)strength, lo, hi);
+        bb_cmd(0x05, 0x02, (unsigned char)strength, lo, hi);
+    } else {
+        bb_cmd((unsigned char)motor, 0x02, (unsigned char)strength, lo, hi);
+    }
+}
+
+static void rumble_stop(int motor)
+{
+    if (motor == 3) {
+        bb_cmd(0x04, 0x00, 0, 0, 0);
+        bb_cmd(0x05, 0x00, 0, 0, 0);
+    } else {
+        bb_cmd((unsigned char)motor, 0x00, 0, 0, 0);
+    }
+}
+
 static void menu_rumble(void)
 {
     int strength = 255;
@@ -1276,27 +1299,26 @@ static void menu_rumble(void)
         if (key[0] == 'b' || key[0] == 'B' || key[0] == 0) return;
 
         switch (key[0]) {
-            case '1': motor = 4; break;
-            case '2': motor = 5; break;
-            case '3': motor = 3; break;
+            case '1':
+            case '2':
+            case '3':
+                motor = (key[0] == '1') ? 4 : (key[0] == '2') ? 5 : 3;
+                rumble_send(motor, strength, length);
+                col(C_OK);
+                printf("\n  Rumble sent to the %s motor.\n",
+                       motor == 3 ? "large and small" : (motor == 4 ? "large" : "small"));
+                col(C_DEF);
+                bb_sleep(300);
+                break;
             case '4':
-                if (motor == 3) {
-                    bb_cmd(0x04, 0x02, (unsigned char)strength,
-                           (unsigned char)(length & 0xff), (unsigned char)(length >> 8));
-                    bb_cmd(0x05, 0x02, (unsigned char)strength,
-                           (unsigned char)(length & 0xff), (unsigned char)(length >> 8));
-                } else {
-                    bb_cmd((unsigned char)motor, 0x02, (unsigned char)strength,
-                           (unsigned char)(length & 0xff), (unsigned char)(length >> 8));
-                }
+                rumble_send(motor, strength, length);
                 col(C_OK);
                 printf("\n  Rumble sent.\n");
                 col(C_DEF);
                 bb_sleep(300);
                 break;
             case '5':
-                bb_cmd((unsigned char)(motor == 3 ? 4 : motor), 0x00, 0, 0, 0);
-                if (motor == 3) bb_cmd(5, 0x00, 0, 0, 0);
+                rumble_stop(motor);
                 col(C_OK);
                 printf("\n  Stop sent.\n");
                 col(C_DEF);
