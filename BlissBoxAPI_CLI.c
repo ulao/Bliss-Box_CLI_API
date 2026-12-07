@@ -3,7 +3,7 @@
 
   Written for Bliss-Box LLC.  Protocol taken from the official API tool
   (BBAPI.cs) and the Device Buddy web API tool.  No external libraries:
-  everything talks to the HID device through SetupAPI / hid.dll.
+  Windows uses SetupAPI / hid.dll, Linux and MiSTer use /dev/hidraw.
 
   What it does
     - status monitor (controller, firmware, player, modes, pressure)
@@ -21,7 +21,8 @@
     - PSX memory card probe (experimental)
     - raw feature report read / write
 
-  Build: see build.bat (MSVC).  Run BlissBoxAPI_CLI.exe --help for switches.
+  Build: build.bat (Windows), build-linux.sh, build-mister.sh.
+  Run BlissBoxAPI_CLI --help for switches.
 
   Report IDs used by the API
     0x11 info (5)  0x12 command (8)  0x13 mapper (28)  0x14 LCD write (192)
@@ -29,20 +30,47 @@
     0x18 LCD read (193)
 */
 
-#define _CRT_SECURE_NO_WARNINGS
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <setupapi.h>
-#include <hidsdi.h>
+#if defined(_WIN32)
+#  define _CRT_SECURE_NO_WARNINGS
+#  define WIN32_LEAN_AND_MEAN
+#  include <windows.h>
+#  include <setupapi.h>
+#  include <hidsdi.h>
+#  include <conio.h>
+#  include <io.h>
+#  pragma comment(lib, "setupapi.lib")
+#  pragma comment(lib, "hid.lib")
+typedef HANDLE bb_handle;
+#  define BB_BAD_HANDLE INVALID_HANDLE_VALUE
+#  define bb_sleep(ms) (Sleep)(ms)
+#else
+#  include <unistd.h>
+#  include <fcntl.h>
+#  include <dirent.h>
+#  include <termios.h>
+#  include <strings.h>
+#  include <sys/ioctl.h>
+#  include <sys/select.h>
+#  include <linux/hidraw.h>
+#  include <errno.h>
+#  include <time.h>
+typedef int bb_handle;
+#  define BB_BAD_HANDLE (-1)
+#  define _stricmp strcasecmp
+static void bb_sleep(int ms)
+{
+    struct timespec ts;
+
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <conio.h>
-#include <io.h>
 #include <ctype.h>
-
-#pragma comment(lib, "setupapi.lib")
-#pragma comment(lib, "hid.lib")
+#include <time.h>
 
 #define BB_VID        0x16D0
 #define MAX_REPORT    600
@@ -62,7 +90,7 @@
 /* ------------------------------------------------------------------ */
 
 typedef struct {
-    HANDLE        h;
+    bb_handle     h;
     int           player;
     unsigned      pid;
     char          product[128];
@@ -81,14 +109,17 @@ typedef struct {
 static DEVICE g_dev;
 static INFO   g_info;
 static int    g_color = 1;
+#if defined(_WIN32)
 static HANDLE g_con;
 static WORD   g_attr = 7;
+#endif
 static int    g_gpa = 0;          /* major version 4 = Gamer-Pro Advanced */
 
 /* ------------------------------------------------------------------ */
 /* small console helpers                                              */
 /* ------------------------------------------------------------------ */
 
+#if defined(_WIN32)
 static void con_init(void)
 {
     CONSOLE_SCREEN_BUFFER_INFO ci;
@@ -97,14 +128,33 @@ static void con_init(void)
     if (GetConsoleScreenBufferInfo(g_con, &ci)) g_attr = ci.wAttributes;
     g_color = _isatty(_fileno(stdout));
 }
+#else
+static void con_init(void)
+{
+    g_color = isatty(STDOUT_FILENO);
+}
+#endif
 
 static void col(int c)
 {
-    if (g_color) SetConsoleTextAttribute(g_con, (WORD)c);
+    if (!g_color) return;
+#if defined(_WIN32)
+    SetConsoleTextAttribute(g_con, (WORD)c);
+#else
+    switch (c) {
+    case C_HDR:  fputs("\033[96m", stdout); break;
+    case C_KEY:  fputs("\033[93m", stdout); break;
+    case C_OK:   fputs("\033[92m", stdout); break;
+    case C_ERR:  fputs("\033[91m", stdout); break;
+    case C_DIM:  fputs("\033[90m", stdout); break;
+    default:     fputs("\033[0m", stdout);  break;
+    }
+#endif
 }
 
 static void cls(void)
 {
+#if defined(_WIN32)
     CONSOLE_SCREEN_BUFFER_INFO ci;
     COORD home;
     DWORD n;
@@ -117,8 +167,12 @@ static void cls(void)
     FillConsoleOutputCharacterA(g_con, ' ', cells, home, &n);
     FillConsoleOutputAttribute(g_con, g_attr, cells, home, &n);
     SetConsoleCursorPosition(g_con, home);
+#else
+    if (g_color) fputs("\033[2J\033[H", stdout);
+#endif
 }
 
+#if defined(_WIN32)
 static void gotoxy(int x, int y)
 {
     COORD p;
@@ -145,6 +199,111 @@ static void erase_rows(int row, int lines)
     p.Y = (SHORT)row;
     FillConsoleOutputCharacterA(g_con, ' ', (DWORD)(78 * lines), p, &n);
 }
+#endif
+
+/* Live blocks redraw in place: Windows erases a fixed row range, terminals
+   rewind over the number of lines the block printed. */
+#if defined(_WIN32)
+static int g_live_top;
+#endif
+static int g_live_rows;
+static int g_live_drawn;
+
+static void live_begin(int rows)
+{
+    g_live_rows = rows;
+    g_live_drawn = 0;
+#if defined(_WIN32)
+    g_live_top = cursor_row();
+#endif
+}
+
+static void live_prepare(void)
+{
+#if defined(_WIN32)
+    erase_rows(g_live_top, g_live_rows);
+    gotoxy(0, g_live_top);
+#else
+    if (g_live_drawn) printf("\033[%dA", g_live_rows);
+#endif
+    g_live_drawn = 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* keyboard                                                           */
+/* ------------------------------------------------------------------ */
+
+#if defined(_WIN32)
+static int bb_kbhit(void)
+{
+    return _kbhit();
+}
+
+static int bb_getch(void)
+{
+    return _getch();
+}
+
+static void raw_mode(int on)
+{
+    (void)on;
+}
+#else
+static struct termios g_tio;
+static int g_raw;
+
+static int bb_kbhit(void)
+{
+    fd_set r;
+    struct timeval tv;
+
+    FD_ZERO(&r);
+    FD_SET(STDIN_FILENO, &r);
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+    return select(STDIN_FILENO + 1, &r, NULL, NULL, &tv) > 0;
+}
+
+static int bb_getch(void)
+{
+    unsigned char c;
+
+    if (read(STDIN_FILENO, &c, 1) != 1) return -1;
+    if (c == 27) {
+        int k;
+        for (k = 0; k < 2; k++) {
+            fd_set r;
+            struct timeval tv;
+            FD_ZERO(&r);
+            FD_SET(STDIN_FILENO, &r);
+            tv.tv_sec = 0;
+            tv.tv_usec = 20000;
+            if (select(STDIN_FILENO + 1, &r, NULL, NULL, &tv) <= 0) break;
+            if (read(STDIN_FILENO, &c, 1) != 1) break;
+        }
+        return 27;
+    }
+    return c;
+}
+
+static void raw_mode(int on)
+{
+    struct termios t;
+
+    if (on == g_raw) return;
+    if (on) {
+        if (tcgetattr(STDIN_FILENO, &g_tio) != 0) return;
+        t = g_tio;
+        t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+        t.c_cc[VMIN] = 0;
+        t.c_cc[VTIME] = 0;
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &t) == 0) g_raw = 1;
+    } else {
+        tcsetattr(STDIN_FILENO, TCSANOW, &g_tio);
+        g_raw = 0;
+    }
+}
+#endif
 
 static void rule(void)
 {
@@ -325,6 +484,7 @@ static void mode_text(int m, char *out, int len)
 /* HID access                                                         */
 /* ------------------------------------------------------------------ */
 
+#if defined(_WIN32)
 static void wide_to_ascii(const wchar_t *w, char *out, int len)
 {
     int i = 0;
@@ -449,30 +609,207 @@ static void list_devices(void)
     }
 }
 
+static int dev_find(unsigned pid, bb_handle *out, char *product, int plen)
+{
+    return hid_find(pid, out, product, plen);
+}
+
+static void dev_close(bb_handle h)
+{
+    CloseHandle(h);
+}
+
+static int dev_set_feature(bb_handle h, const unsigned char *data, int len)
+{
+    return HidD_SetFeature(h, (PVOID)data, (ULONG)len) ? 1 : 0;
+}
+
+static int dev_write(bb_handle h, const unsigned char *data, int len)
+{
+    DWORD wrote = 0;
+    return WriteFile(h, data, (DWORD)len, &wrote, NULL) ? 1 : 0;
+}
+
+static int dev_get_feature(bb_handle h, unsigned char *data, int len)
+{
+    return HidD_GetFeature(h, data, (ULONG)(len + 1)) ? 1 : 0;
+}
+
+#else  /* Linux and MiSTer: hidraw */
+
+static int dev_find(unsigned pid, bb_handle *out, char *product, int plen)
+{
+    DIR *d;
+    struct dirent *e;
+    int found = 0;
+
+    if (product && plen) product[0] = 0;
+    d = opendir("/sys/class/hidraw");
+    if (!d) return 0;
+
+    while (!found && (e = readdir(d)) != NULL) {
+        char path[300];
+        char line[256];
+        char name[128];
+        unsigned bus = 0, vid = 0, did = 0;
+        FILE *f;
+        int have = 0;
+
+        if (strncmp(e->d_name, "hidraw", 6) != 0) continue;
+        snprintf(path, sizeof(path), "/sys/class/hidraw/%s/device/uevent", e->d_name);
+        f = fopen(path, "r");
+        if (!f) continue;
+        name[0] = 0;
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "HID_ID=%x:%x:%x", &bus, &vid, &did) == 3) {
+                have = 1;
+            } else if (strncmp(line, "HID_NAME=", 9) == 0) {
+                size_t n;
+                n = strlen(line + 9);
+                if (n >= sizeof(name)) n = sizeof(name) - 1;
+                memcpy(name, line + 9, n);
+                name[n] = 0;
+                while (n > 0 && (name[n - 1] == '\n' || name[n - 1] == '\r')) name[--n] = 0;
+            }
+        }
+        fclose(f);
+        (void)bus;
+        if (!have || vid != BB_VID || did != pid) continue;
+
+        snprintf(path, sizeof(path), "/dev/%s", e->d_name);
+        {
+            int fd = open(path, O_RDWR);
+            if (fd < 0) continue;
+            *out = fd;
+            if (product && plen) snprintf(product, (size_t)plen, "%s", name);
+            found = 1;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static void list_devices(void)
+{
+    DIR *d;
+    struct dirent *e;
+    int count = 0;
+
+    d = opendir("/sys/class/hidraw");
+    if (!d) {
+        printf("  Could not enumerate /sys/class/hidraw.\n");
+        return;
+    }
+    while ((e = readdir(d)) != NULL) {
+        char path[300];
+        char line[256];
+        char name[128];
+        unsigned bus = 0, vid = 0, did = 0;
+        FILE *f;
+        int have = 0;
+
+        if (strncmp(e->d_name, "hidraw", 6) != 0) continue;
+        snprintf(path, sizeof(path), "/sys/class/hidraw/%s/device/uevent", e->d_name);
+        f = fopen(path, "r");
+        if (!f) continue;
+        name[0] = 0;
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "HID_ID=%x:%x:%x", &bus, &vid, &did) == 3) {
+                have = 1;
+            } else if (strncmp(line, "HID_NAME=", 9) == 0) {
+                size_t n;
+                n = strlen(line + 9);
+                if (n >= sizeof(name)) n = sizeof(name) - 1;
+                memcpy(name, line + 9, n);
+                name[n] = 0;
+                while (n > 0 && (name[n - 1] == '\n' || name[n - 1] == '\r')) name[--n] = 0;
+            }
+        }
+        fclose(f);
+        (void)bus;
+        if (!have || vid != BB_VID) continue;
+
+        col(C_OK);
+        printf("  %04X:%04X", vid, did);
+        col(C_DEF);
+        printf("  %-32s", name);
+        if (did >= 0x0d04 && did <= 0x0d07)
+            printf("player port %d", (int)(did - 0x0d03));
+        else if (did == 0x04fb) printf("bootloader / GPA update");
+        else if (did == 0x0a5f) printf("update mode");
+        else if (did == 0x0a60) printf("4-Play v1.5");
+        printf("  (/dev/%s)\n", e->d_name);
+        count++;
+    }
+    closedir(d);
+    if (!count) {
+        col(C_WARN);
+        printf("  No Bliss-Box HID devices found (VID %04X).\n", BB_VID);
+        col(C_DEF);
+    }
+}
+
+static void dev_close(bb_handle h)
+{
+    close(h);
+}
+
+static int dev_set_feature(bb_handle h, const unsigned char *data, int len)
+{
+    return ioctl(h, HIDIOCSFEATURE(len), (void *)data) >= 0;
+}
+
+static int dev_write(bb_handle h, const unsigned char *data, int len)
+{
+    int n = 0;
+
+    while (n < len) {
+        ssize_t w = write(h, data + n, (size_t)(len - n));
+        if (w <= 0) return 0;
+        n += (int)w;
+    }
+    return 1;
+}
+
+static int dev_get_feature(bb_handle h, unsigned char *data, int len)
+{
+    unsigned char tmp[MAX_REPORT];
+    unsigned char id = data[0];
+
+    if (len + 1 > (int)sizeof(tmp)) return 0;
+    memset(tmp, 0, sizeof(tmp));
+    tmp[0] = id;
+    if (ioctl(h, HIDIOCGFEATURE(len + 1), tmp) < 0) return 0;
+    if (tmp[0] == id) memmove(data, tmp + 1, (size_t)len);
+    else memmove(data, tmp, (size_t)len);
+    return 1;
+}
+
+#endif
+
 static void bb_close(void)
 {
-    if (g_dev.open && g_dev.h != INVALID_HANDLE_VALUE) CloseHandle(g_dev.h);
-    g_dev.h = INVALID_HANDLE_VALUE;
+    if (g_dev.open && g_dev.h != BB_BAD_HANDLE) dev_close(g_dev.h);
+    g_dev.h = BB_BAD_HANDLE;
     g_dev.open = 0;
     g_info.valid = 0;
 }
 
 static int bb_open(int player)
 {
-    HANDLE h = INVALID_HANDLE_VALUE;
+    bb_handle h = BB_BAD_HANDLE;
     char product[128];
     unsigned pid;
 
     bb_close();
     pid = 0x0d03u + (unsigned)player;
-    if (!hid_find(pid, &h, product, sizeof(product))) return 0;
+    if (!dev_find(pid, &h, product, sizeof(product))) return 0;
 
     g_dev.h = h;
     g_dev.player = player;
     g_dev.pid = pid;
     g_dev.open = 1;
-    strncpy(g_dev.product, product, sizeof(g_dev.product) - 1);
-    g_dev.product[sizeof(g_dev.product) - 1] = 0;
+    snprintf(g_dev.product, sizeof(g_dev.product), "%s", product);
     return 1;
 }
 
@@ -480,24 +817,20 @@ static int bb_open(int player)
 static int feat_write(const unsigned char *data, int len)
 {
     if (!g_dev.open) return 0;
-    if (!HidD_SetFeature(g_dev.h, (PVOID)data, (ULONG)len)) return 0;
-    return 1;
+    return dev_set_feature(g_dev.h, data, len);
 }
 
 /* read one feature report: payload (without report id) is copied to out */
 static int feat_read(unsigned char id, unsigned char *out, int len)
 {
     unsigned char buf[MAX_REPORT];
-    int i;
 
     if (!g_dev.open) return 0;
     if (len + 1 > (int)sizeof(buf)) return 0;
     memset(buf, 0, sizeof(buf));
     buf[0] = id;
-    if (!HidD_GetFeature(g_dev.h, buf, (ULONG)(len + 1))) return 0;
-    /* HidD_GetFeature returns the report data only: the report id we wrote
-       is replaced by the first payload byte. */
-    for (i = 0; i < len; i++) out[i] = buf[i];
+    if (!dev_get_feature(g_dev.h, buf, len)) return 0;
+    memcpy(out, buf, (size_t)len);
     return 1;
 }
 
@@ -519,7 +852,7 @@ static int bb_refresh(void)
             g_gpa = (b[2] == 4);
             return 1;
         }
-        Sleep(15);
+        bb_sleep(15);
     }
     return 0;
 }
@@ -591,7 +924,7 @@ static int bb_send_data(const unsigned char *data, int len, int use)
             c++;
         }
         if (!feat_write(r, 9)) return 0;
-        Sleep(1);
+        bb_sleep(1);
     }
     return 1;
 }
@@ -607,7 +940,7 @@ static int bb_native(const unsigned char *data, int len, int use,
     if (!bb_send_data(data, len, use)) return 0;
 
     for (tries = 0; tries < 30; tries++) {
-        Sleep(20);
+        bb_sleep(20);
         if (feat_read(0x16, b, 256)) {
             if (b[1] == (unsigned char)use && b[2] > 0 &&
                 b[0] == (unsigned char)(g_dev.player + 3)) {
@@ -630,7 +963,7 @@ static int bb_eeprom(unsigned char *e)
 
     for (i = 0; i < 6; i++) {
         if (feat_read(0x17, e, 48) && e[1] >= 3 && e[1] <= 7) return 1;
-        Sleep(30);
+        bb_sleep(30);
     }
     /* still return what we got: the caller shows the raw bytes */
     return feat_read(0x17, e, 48);
@@ -735,27 +1068,30 @@ static int parse_hex(const char *s, unsigned char *out, int max)
 static void menu_status(void)
 {
     char line[160];
-    int top;
+    int i;
+    const int rows = 18;
 
     screen("Status monitor");
     col(C_DIM);
     printf("  Live view.  Press any key to return.\n\n");
     col(C_DEF);
-    top = cursor_row();
+    live_begin(rows);
+    raw_mode(1);
 
-    while (!_kbhit()) {
+    while (!bb_kbhit()) {
         unsigned char p[16];
-        int i;
+        int drawn = 0;
 
+        live_prepare();
         if (!bb_refresh()) {
             col(C_ERR);
             printf("  Adapter stopped answering.\n");
             col(C_DEF);
+            for (i = 1; i < rows; i++) printf("                    \n");
+            fflush(stdout);
             break;
         }
 
-        erase_rows(top, 20);
-        gotoxy(0, top);
         mode_text(g_info.modes, line, sizeof(line));
         printf("  Controller ...... %-24s  id %3d      \n",
                controller_name(g_info.controller), g_info.controller);
@@ -778,16 +1114,20 @@ static void menu_status(void)
                     for (j = 0; j < 24; j++) putchar(j < k ? '#' : ' ');
                     col(C_DEF);
                     printf("] %3d   \n", v);
+                    drawn++;
                 }
             }
         } else {
             printf("  (pressure bars are shown for PSX Dual Shock pads)          \n");
         }
+        for (; drawn < 12; drawn++) printf("                    \n");
+        printf("                    \n");
         fflush(stdout);
-        Sleep(180);
+        bb_sleep(180);
     }
-    _getch();
-    if (_kbhit()) _getch();
+    raw_mode(0);
+    bb_getch();
+    if (bb_kbhit()) bb_getch();
 }
 
 /* ------------------------------------------------------------------ */
@@ -884,7 +1224,7 @@ static void menu_modes(void)
                 case '5': modes ^= 0x80; break;
             }
             bb_cmd(0x01, modes, 0x00, 0, 0);
-            Sleep(30);
+            bb_sleep(30);
             bb_refresh();
         } else if (key[0] == 's' || key[0] == 'S') {
             if (yesno("  Save these modes to flash? (y/n): ")) {
@@ -897,7 +1237,7 @@ static void menu_modes(void)
         } else if (key[0] == 'd' || key[0] == 'D') {
             if (yesno("  Restore ALL settings to factory defaults? (y/n): ")) {
                 bb_cmd(0x01, 0xff, 0x02, 0, 0);
-                Sleep(300);
+                bb_sleep(300);
                 col(C_OK);
                 printf("\n  Defaults restored.  Resetting the adapter is recommended.\n");
                 col(C_DEF);
@@ -952,7 +1292,7 @@ static void menu_rumble(void)
                 col(C_OK);
                 printf("\n  Rumble sent.\n");
                 col(C_DEF);
-                Sleep(300);
+                bb_sleep(300);
                 break;
             case '5':
                 bb_cmd((unsigned char)(motor == 3 ? 4 : motor), 0x00, 0, 0, 0);
@@ -960,7 +1300,7 @@ static void menu_rumble(void)
                 col(C_OK);
                 printf("\n  Stop sent.\n");
                 col(C_DEF);
-                Sleep(300);
+                bb_sleep(300);
                 break;
             case '6':
                 ask_int("  Strength 0-255: ", strength, &strength);
@@ -1036,7 +1376,7 @@ static void range_mask_menu(void)
             col(C_OK);
             printf("\n  Range mask sent: 0x%02X\n", mask);
             col(C_DEF);
-            Sleep(400);
+            bb_sleep(400);
         }
     }
 }
@@ -1174,7 +1514,7 @@ static void menu_mapper(void)
             if (key[0] == '3') memcpy(map, MAP_360, sizeof(map));
             loaded_from_flash = 0;
         } else if (key[0] == '4') {
-            int slot, value, i;
+            int slot = 0, value = 0, i;
             ask_int("  slot 1-24: ", 1, &slot);
             if (slot < 1 || slot > 24) continue;
             printf("  values: 0 none, 1-24 buttons, 25 pad up, 26 pad down,\n");
@@ -1281,21 +1621,22 @@ static void menu_talk(void)
 
 static void pressure_live(void)
 {
-    int top;
+    int i;
+    const int rows = 13;
 
     screen("PSX pressure - live");
     col(C_DIM);
     printf("  Press any key to return.\n\n");
     col(C_DEF);
-    top = cursor_row();
+    live_begin(rows);
+    raw_mode(1);
 
-    while (!_kbhit()) {
+    while (!bb_kbhit()) {
         unsigned char p[16];
-        int i;
+        int drawn = 0;
 
+        live_prepare();
         if (feat_read(0x15, p, 13)) {
-            erase_rows(top, 14);
-            gotoxy(0, top);
             for (i = 0; i < 12; i++) {
                 int v = p[i + 1];
                 int k = v * 30 / 255;
@@ -1305,14 +1646,17 @@ static void pressure_live(void)
                 for (j = 0; j < 30; j++) putchar(j < k ? '#' : ' ');
                 col(C_DEF);
                 printf("] %3d    \n", v);
+                drawn++;
             }
-            printf("                                                                \n");
         }
+        for (; drawn < 12; drawn++) printf("                    \n");
+        printf("                                                                \n");
         fflush(stdout);
-        Sleep(90);
+        bb_sleep(90);
     }
-    _getch();
-    if (_kbhit()) _getch();
+    raw_mode(0);
+    bb_getch();
+    if (bb_kbhit()) bb_getch();
 }
 
 static void pressure_config(void)
@@ -1352,7 +1696,7 @@ static void pressure_config(void)
     if (!yesno("\n  Send and save these defaults? (y/n): ")) return;
     bb_cmd(0x20, (unsigned char)(v[0] + 1), (unsigned char)(v[1] + 1),
            (unsigned char)(v[2] + 1), (unsigned char)(v[3] + 1));
-    Sleep(50);
+    bb_sleep(50);
     bb_cmd(0x01, 0xff, 0x01, 0, 0);
     col(C_OK);
     printf("\n  Pressure defaults written.\n");
@@ -1789,7 +2133,7 @@ static void menu_maintenance(void)
         } else if (key[0] == '2') {
             if (yesno("  Really restore factory defaults? (y/n): ")) {
                 bb_cmd(0x01, 0xff, 0x02, 0, 0);
-                Sleep(300);
+                bb_sleep(300);
                 col(C_OK);
                 printf("\n  Defaults restored.\n");
                 col(C_DEF);
@@ -1802,7 +2146,7 @@ static void menu_maintenance(void)
         } else if (key[0] == '3') {
             int player = g_dev.player;
             bb_cmd(0x10, 0, 0, 0, 0);
-            Sleep(1200);
+            bb_sleep(1200);
             bb_close();
             if (bb_open(player)) bb_refresh();
             col(C_OK);
@@ -1810,7 +2154,7 @@ static void menu_maintenance(void)
                    g_dev.open ? "back" : "not answering yet - replug it");
             col(C_DEF);
         }
-        Sleep(200);
+        bb_sleep(200);
         pause_any();
     }
 }
@@ -1857,7 +2201,7 @@ static void menu_advanced(void)
             col(C_OK);
             printf("\n  Turbo set to %d.\n", turbo);
             col(C_DEF);
-            Sleep(300);
+            bb_sleep(300);
         } else if (key[0] == '2') {
             int v = latency;
             ask_int("  latency ms (1,2,4,8,16,32,64,128): ", latency, &v);
@@ -1868,7 +2212,7 @@ static void menu_advanced(void)
             col(C_OK);
             printf("\n  Latency set to %d ms.\n", latency);
             col(C_DEF);
-            Sleep(300);
+            bb_sleep(300);
         } else if (key[0] == '3') {
             int v = alt;
             ask_int("  alt map 0-3 (255 clears): ", alt, &v);
@@ -1880,7 +2224,7 @@ static void menu_advanced(void)
             col(C_OK);
             printf("\n  Alt map set to %d.\n", alt);
             col(C_DEF);
-            Sleep(300);
+            bb_sleep(300);
         }
     }
 }
@@ -1921,13 +2265,12 @@ static int hex_load(const char *path, unsigned char *buf, int buflen,
     return 1;
 }
 
-static int flash_write65(HANDLE h, const unsigned char *buf, int len)
+static int flash_write65(bb_handle h, const unsigned char *buf, int len)
 {
-    DWORD wrote = 0;
-    return WriteFile(h, buf, (DWORD)len, &wrote, NULL) ? 1 : 0;
+    return dev_write(h, buf, len);
 }
 
-static int gpa_cmd(HANDLE h, unsigned high, unsigned low, unsigned a1,
+static int gpa_cmd(bb_handle h, unsigned high, unsigned low, unsigned a1,
                    unsigned a2, unsigned count, const unsigned char *data,
                    int start)
 {
@@ -1954,7 +2297,7 @@ static void menu_firmware(void)
     char path[260];
     static unsigned char image[65792];
     int start, end;
-    HANDLE h;
+    bb_handle h;
     char product[128];
     int gpa;
     int ok;
@@ -1994,7 +2337,7 @@ static void menu_firmware(void)
     if (!ask("  Type FLASH to start: ", key, sizeof(key))) return;
     if (strcmp(key, "FLASH") != 0) return;
 
-    if (!hid_find(gpa ? 0x04fb : 0x0a5f, &h, product, sizeof(product))) {
+    if (!dev_find(gpa ? 0x04fb : 0x0a5f, &h, product, sizeof(product))) {
         col(C_ERR);
         printf("\n  Update device not found.  Hold the reset button and replug.\n");
         col(C_DEF);
@@ -2042,12 +2385,12 @@ static void menu_firmware(void)
             r[1] = (unsigned char)(start & 0xff);
             r[2] = (unsigned char)((start >> 8) & 0xff);
             for (d = 0; d < 128; d++) r[4 + d] = image[start + d];
-            if (!HidD_SetFeature(h, r, 133)) { ok = 0; break; }
+            if (!dev_set_feature(h, r, 133)) { ok = 0; break; }
             start += 128;
-            Sleep(2);
+            bb_sleep(2);
         }
     }
-    CloseHandle(h);
+    dev_close(h);
     printf("\r        \r");
     if (ok) {
         col(C_OK);
@@ -2142,7 +2485,7 @@ static void menu_raw(void)
         if (!ask("\n  choice: ", key, sizeof(key))) return;
         if (key[0] == '1') {
             unsigned char out[300];
-            int id, n;
+            int id = 0, n;
             ask_hex_int("  report id (hex, e.g. 11): ", 0x11, &id);
             n = 64;
             if (id == 0x11) n = 5;
@@ -2164,7 +2507,7 @@ static void menu_raw(void)
             pause_any();
         } else if (key[0] == '2') {
             unsigned char data[300];
-            int id, n;
+            int id = 0, n;
             ask_hex_int("  report id (hex): ", 0x12, &id);
             if (!ask("  bytes (hex, up to 200): ", b, sizeof(b))) return;
             n = parse_hex(b, data, 200);
@@ -2393,7 +2736,7 @@ int main(int argc, char **argv)
     int no_color = 0;
 
     memset(&g_dev, 0, sizeof(g_dev));
-    g_dev.h = INVALID_HANDLE_VALUE;
+    g_dev.h = BB_BAD_HANDLE;
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--no-color") == 0) no_color = 1;

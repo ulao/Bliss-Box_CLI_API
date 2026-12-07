@@ -2,7 +2,8 @@ Bliss-Box API CLI
 =================
 
 A menu driven command line version of the Bliss-Box API tool.
-No DLLs, no runtime, no installer: one exe.
+Windows: one exe, no DLLs, no runtime, no installer.
+Linux / MiSTer: one static binary, no libraries.
 
 Run
 ---
@@ -65,10 +66,24 @@ Build
 -----
   build.bat          MSVC 2022 x64, static runtime (/MT)
   cl /O2 /MT BlissBoxAPI_CLI.c /link setupapi.lib hid.lib
+  build-linux.sh     Linux x86-64 static (zig)
+  build-mister.sh    MiSTer ARMv7 static (zig)
+
+Linux / MiSTer
+--------------
+Ready to run binaries are in linux/ (x86-64) and mister/ (ARMv7).
+
+  chmod +x BlissBoxAPI_CLI
+  ./BlissBoxAPI_CLI --diag
+  ./BlissBoxAPI_CLI
+
+The adapter is /dev/hidrawN (VID 16d0); opening it usually needs root
+or a udev rule.  See linux/README.txt and mister/README.txt.
 
 Source layout: one file.  HID access is SetupAPI + hid.dll feature
-reports (HidD_SetFeature / HidD_GetFeature), the same path the original
-API tool uses.  Protocol constants are documented in the file header.
+reports (HidD_SetFeature / HidD_GetFeature) on Windows, /dev/hidraw
+with HIDIOCSFEATURE / HIDIOCGFEATURE on Linux and MiSTer.  Protocol
+constants are documented in the file header.
 
 Report ids
 ----------

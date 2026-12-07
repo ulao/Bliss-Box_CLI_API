@@ -1,8 +1,9 @@
 # Bliss-Box API CLI
 
-A menu driven command line version of the Bliss-Box API tool for Windows.
-One exe, no DLLs, no installer: it talks to the adapter over HID with the
-same feature reports the official API tool and Device Buddy use.
+A menu driven command line version of the Bliss-Box API tool for Windows,
+Linux and MiSTer. One exe (one static binary on Linux / MiSTer), no DLLs,
+no installer: it talks to the adapter over HID with the same feature
+reports the official API tool and Device Buddy use.
 
 ```
 ================================================================
@@ -25,6 +26,16 @@ BlissBoxAPI_CLI.exe --port 2     start on player port 2
 BlissBoxAPI_CLI.exe --diag       list Bliss-Box devices and ports
 BlissBoxAPI_CLI.exe --no-color   plain text (logs, screen readers)
 BlissBoxAPI_CLI.exe --help
+```
+
+Linux and MiSTer use the same switches:
+
+```
+./BlissBoxAPI_CLI                start the menus
+./BlissBoxAPI_CLI --port 2       start on player port 2
+./BlissBoxAPI_CLI --diag         list Bliss-Box devices and ports
+./BlissBoxAPI_CLI --no-color     plain text
+./BlissBoxAPI_CLI --help
 ```
 
 The tool scans player ports 1-4 (VID `16D0`, PID `0D04`-`0D07`). If one
@@ -74,6 +85,8 @@ Every submenu uses numbers and `B` to go back. Enter keeps a value.
 
 ## Build
 
+Windows:
+
 ```
 build.bat
 ```
@@ -84,15 +97,34 @@ or
 cl /nologo /O2 /MT /W3 BlissBoxAPI_CLI.c /link setupapi.lib hid.lib
 ```
 
-The build uses the MSVC x64 static runtime (`/MT`), so the exe needs
-nothing beyond Windows. `build.bat` calls `vcvars64.bat` from Visual
-Studio 2022; adjust that path if your install is elsewhere.
+Linux x86-64 and MiSTer (ARMv7) use the same source with the hidraw
+backend. Both scripts need [zig](https://ziglang.org) on `PATH` (or set
+`ZIG` to the full path):
+
+```
+./build-linux.sh     # linux/BlissBoxAPI_CLI
+./build-mister.sh    # mister/BlissBoxAPI_CLI
+```
+
+or
+
+```
+zig cc -target x86_64-linux-musl -O2 -s -static -o linux/BlissBoxAPI_CLI BlissBoxAPI_CLI.c
+zig cc -target arm-linux-musleabihf -O2 -s -static -o mister/BlissBoxAPI_CLI BlissBoxAPI_CLI.c
+```
+
+The Windows build uses the MSVC x64 static runtime (`/MT`), so the exe
+needs nothing beyond Windows. `build.bat` calls `vcvars64.bat` from
+Visual Studio 2022; adjust that path if your install is elsewhere. The
+Linux and MiSTer builds are static musl binaries, so they need no
+libraries on the target.
 
 ## Protocol
 
 HID access is SetupAPI plus `hid.dll` feature reports
-(`HidD_SetFeature` / `HidD_GetFeature`), the same path the original API
-tool uses. Everything is in `BlissBoxAPI_CLI.c`.
+(`HidD_SetFeature` / `HidD_GetFeature`) on Windows, and `/dev/hidraw`
+with `HIDIOCSFEATURE` / `HIDIOCGFEATURE` on Linux and MiSTer. Everything
+is in `BlissBoxAPI_CLI.c`.
 
 | Report | Use | Size |
 |--------|-----|------|
@@ -112,6 +144,7 @@ rumble, `05` small rumble, `06` range mask, `08` player, `10` reset,
 
 ## Status
 
-Compiled and menu-tested on Windows with a simulated adapter. The USB
-paths have not been verified against hardware in this repo; report what
-your adapter does and it will be fixed.
+Compiled and menu-tested on Windows with a simulated adapter, and built
+and launched on Linux (x86-64 static). The USB paths have not been
+verified against hardware in this repo; report what your adapter does
+and it will be fixed.
